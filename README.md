@@ -6,7 +6,7 @@ Vanity SSH key generator. Brute-force generates SSH key pairs until the base64 p
 
 ```
 make
-./target/release/ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] '<regex>'
+./target/release/ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] [--no-progress] '<regex>'
 ```
 
 ### Arguments
@@ -17,6 +17,7 @@ make
 | `-t`, `--type <TYPE>` | No | Key type: `ed25519` (default) or `ecdsa` (NIST P-256). `ssh-ed25519`, `nistp256` and `ecdsa-sha2-nistp256` are accepted as aliases |
 | `-j`, `--threads <N>` | No | Number of worker threads (defaults to 75% of available CPU cores) |
 | `--overwrite` | No | Replace existing output files instead of refusing to run |
+| `--no-progress` | No | Don't print the running key count to stderr |
 | `-h`, `--help` | No | Show a help screen and exit |
 
 Options that take a value also accept the `--option=value` form, e.g. `--type=ecdsa` or `--threads=4`.
@@ -85,7 +86,7 @@ Existing keys are never clobbered by accident. Without `--overwrite`:
 - the program checks for both output files before it starts and exits with an error if either exists, so you don't wait through a long search for nothing;
 - the files are created exclusively when written, so a file that appears while the search is running is still not replaced (the write fails with an error instead).
 
-The matching public key and total number of keys tested are printed to stdout. Progress updates (total keys tested) are printed to stderr roughly every 100k keys per thread.
+The matching public key and total number of keys tested are printed to stdout. Progress updates (total keys tested) are printed to stderr roughly every 100k keys per thread for Ed25519, and every 1M keys per thread for ECDSA (which searches about 15x faster). Pass `--no-progress` to turn them off; the final count is still printed.
 
 ## Building
 

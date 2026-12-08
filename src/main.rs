@@ -34,8 +34,12 @@ const EC_B64: usize = 140;
 /// 39 is already 3-byte aligned, so the point starts exactly at base64 char 52.
 const EC_FROM: usize = 39;
 
-/// Keys between progress reports, per thread.
+/// Ed25519 keys between progress reports, per thread.
 const REPORT_EVERY: u64 = 100_000;
+
+/// ECDSA keys between progress reports, per thread. The batched walk is ~15x
+/// faster than Ed25519, so it reports 10x less often to keep stderr readable.
+const EC_REPORT_EVERY: u64 = REPORT_EVERY * 10;
 
 /// Steps before the ECDSA walk picks a fresh random starting scalar.
 /// A multiple of `EC_BATCH`, so re-seeding always falls on a batch boundary.
@@ -48,7 +52,8 @@ const EC_RESEED_EVERY: u64 = 4_000_000;
 const EC_BATCH: usize = 256;
 const _: () = assert!(EC_RESEED_EVERY.is_multiple_of(EC_BATCH as u64));
 
-const USAGE: &str = "Usage: ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] <regex>";
+const USAGE: &str =
+    "Usage: ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] [--no-progress] <regex>";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -68,6 +73,7 @@ Options:
   -t, --type <TYPE>   Key type: ed25519 (default) or ecdsa (NIST P-256)
   -j, --threads <N>   Worker threads (default: 75% of available cores)
       --overwrite     Replace existing output files instead of refusing
+      --no-progress   Don't print running key counts to stderr
   -h, --help          Show this help
 
 Output is written to id_ed25519 / id_ed25519.pub, or id_ecdsa /
@@ -125,18 +131,37 @@ struct Progress<'a> {
     total: &'a AtomicU64,
     count: u64,
     reported: u64,
+    /// Local keys between flushes to `total`.
+    every: u64,
+    /// Whether each flush prints the running total to stderr.
+    print: bool,
 }
 
-impl Progress<'_> {
+impl<'a> Progress<'a> {
+    fn new(found: &'a AtomicBool, total: &'a AtomicU64, every: u64, print: bool) -> Self {
+        Progress {
+            found,
+            total,
+            count: 0,
+            reported: 0,
+            every,
+            print,
+        }
+    }
+
     /// Records `n` more candidates, flushing to the shared counter every
-    /// `REPORT_EVERY`. A threshold rather than an exact multiple, since the ECDSA
-    /// walk advances the count a whole batch at a time.
+    /// `every` keys. A threshold rather than an exact multiple, since the ECDSA
+    /// walk advances the count a whole batch at a time. The flush happens even
+    /// when printing is off, so the final "Found after" total stays accurate.
     fn tick(&mut self, n: u64) {
         self.count += n;
         let delta = self.count - self.reported;
-        if delta >= REPORT_EVERY {
+        if delta >= self.every {
             self.reported = self.count;
-            eprintln!("{}", self.total.fetch_add(delta, Ordering::Relaxed) + delta);
+            let total = self.total.fetch_add(delta, Ordering::Relaxed) + delta;
+            if self.print {
+                eprintln!("{}", total);
+            }
         }
     }
 
@@ -266,6 +291,7 @@ fn main() {
     let mut type_arg: Option<String> = None;
     let mut threads_arg: Option<String> = None;
     let mut overwrite = false;
+    let mut show_progress = true;
     let mut positional: Vec<String> = Vec::new();
     let mut args = env::args().skip(1);
 
@@ -292,6 +318,8 @@ fn main() {
             }
         } else if arg == "--overwrite" {
             overwrite = true;
+        } else if arg == "--no-progress" {
+            show_progress = false;
         } else if arg == "-h" || arg == "--help" {
             help();
         } else if arg.starts_with('-') && arg != "-" {
@@ -368,18 +396,19 @@ fn main() {
 
             thread::spawn(move || {
                 let re = Regex::new(&pattern).unwrap();
-                let mut progress = Progress {
-                    found: &found,
-                    total: &total_count,
-                    count: 0,
-                    reported: 0,
-                };
-
-                let key = match algorithm {
+                let ecdsa = matches!(
+                    algorithm,
                     Algorithm::Ecdsa {
-                        curve: EcdsaCurve::NistP256,
-                    } => search_ecdsa(&re, &mut progress),
-                    _ => search_ed25519(&re, &mut progress),
+                        curve: EcdsaCurve::NistP256
+                    }
+                );
+                let every = if ecdsa { EC_REPORT_EVERY } else { REPORT_EVERY };
+                let mut progress = Progress::new(&found, &total_count, every, show_progress);
+
+                let key = if ecdsa {
+                    search_ecdsa(&re, &mut progress)
+                } else {
+                    search_ed25519(&re, &mut progress)
                 }?;
 
                 found.store(true, Ordering::Relaxed);
@@ -423,12 +452,7 @@ mod tests {
         let re = Regex::new(pattern).unwrap();
         let found = AtomicBool::new(false);
         let total = AtomicU64::new(0);
-        let mut progress = Progress {
-            found: &found,
-            total: &total,
-            count: 0,
-            reported: 0,
-        };
+        let mut progress = Progress::new(&found, &total, REPORT_EVERY, false);
         let key = search_ecdsa(&re, &mut progress).expect("search returns a key");
         (key, progress.count)
     }
@@ -436,8 +460,7 @@ mod tests {
     /// Re-derives the public point from the stored private scalar and checks it
     /// against the stored public key, so a batch index off by one would fail.
     fn assert_consistent(key: &PrivateKey, pattern: &str) {
-        let KeypairData::Ecdsa(EcdsaKeypair::NistP256 { public, private }) = key.key_data()
-        else {
+        let KeypairData::Ecdsa(EcdsaKeypair::NistP256 { public, private }) = key.key_data() else {
             panic!("expected a P-256 key");
         };
         let secret = p256::SecretKey::from_slice(private.as_ref()).unwrap();
@@ -448,7 +471,10 @@ mod tests {
         );
         let openssh = key.public_key().to_openssh().unwrap();
         let b64 = openssh.split_whitespace().nth(1).unwrap();
-        assert!(Regex::new(pattern).unwrap().is_match(b64), "{b64} !~ {pattern}");
+        assert!(
+            Regex::new(pattern).unwrap().is_match(b64),
+            "{b64} !~ {pattern}"
+        );
     }
 
     #[test]
@@ -478,14 +504,22 @@ mod tests {
         let re = Regex::new("^.{40}x").unwrap();
         let found = AtomicBool::new(false);
         let total = AtomicU64::new(0);
-        let mut progress = Progress {
-            found: &found,
-            total: &total,
-            count: 0,
-            reported: 0,
-        };
+        let mut progress = Progress::new(&found, &total, REPORT_EVERY, false);
         let key = search_ed25519(&re, &mut progress).unwrap();
         let openssh = key.public_key().to_openssh().unwrap();
         assert!(re.is_match(openssh.split_whitespace().nth(1).unwrap()));
+    }
+
+    #[test]
+    fn progress_flushes_without_printing() {
+        let found = AtomicBool::new(false);
+        let total = AtomicU64::new(0);
+        let mut progress = Progress::new(&found, &total, 1_000, false);
+        for _ in 0..10 {
+            progress.tick(256);
+        }
+        // 2560 keys: flushed at 1024 and 2048, remainder 512 still local.
+        assert_eq!(total.load(Ordering::Relaxed), 2048);
+        assert_eq!(progress.finish(), 2560);
     }
 }
