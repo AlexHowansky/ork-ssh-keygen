@@ -1,8 +1,9 @@
 use base64ct::{Base64, Encoding};
 use ed25519_dalek::SigningKey;
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::{BatchNormalize, Generate};
 use p256::{ProjectivePoint, Scalar};
-use rand::RngCore;
+use rand::Rng;
 use regex::Regex;
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair};
 use ssh_key::{Algorithm, EcdsaCurve, LineEnding, PrivateKey};
@@ -37,7 +38,15 @@ const EC_FROM: usize = 39;
 const REPORT_EVERY: u64 = 100_000;
 
 /// Steps before the ECDSA walk picks a fresh random starting scalar.
+/// A multiple of `EC_BATCH`, so re-seeding always falls on a batch boundary.
 const EC_RESEED_EVERY: u64 = 4_000_000;
+
+/// Points converted to affine together by the ECDSA walk. One field inversion
+/// (~250 field multiplications) is shared across the whole batch, at a cost of
+/// about 3 extra multiplications per point. The point buffers live on the
+/// worker's stack (~40 KiB at 256).
+const EC_BATCH: usize = 256;
+const _: () = assert!(EC_RESEED_EVERY.is_multiple_of(EC_BATCH as u64));
 
 const USAGE: &str = "Usage: ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] <regex>";
 
@@ -148,7 +157,7 @@ fn as_str(bytes: &[u8]) -> &str {
 /// signing scalar as SHA-512(seed), so there is no way to walk the scalar
 /// incrementally and still have a seed to write out.
 fn search_ed25519(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let mut seed = [0u8; 32];
 
     let mut blob = [0u8; ED_BLOB];
@@ -177,19 +186,26 @@ fn search_ed25519(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
 
 /// ECDSA P-256 search. Unlike Ed25519 the OpenSSH format stores the private scalar
 /// directly, so consecutive candidates can be walked as d+1 / P+G — one point
-/// addition plus one affine conversion each, instead of a full scalar multiplication.
+/// addition each instead of a full scalar multiplication. The walk runs in
+/// batches of `EC_BATCH` projective points, which `BatchNormalize` converts to
+/// affine with a single shared field inversion (Montgomery's trick).
 fn search_ecdsa(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     let mut blob = [0u8; EC_BLOB];
     blob[..EC_PREFIX.len()].copy_from_slice(EC_PREFIX);
     let mut b64 = [0u8; EC_B64];
     Base64::encode(&blob, &mut b64).expect("base64 buffer sized for blob");
 
-    let generator = ProjectivePoint::GENERATOR;
-    let mut scalar = *p256::NonZeroScalar::random(&mut rng).as_ref();
-    let mut point = generator * scalar;
-    let mut since_reseed = 0u64;
+    // Mixed (projective + affine) addition is cheaper than projective + projective.
+    let generator = p256::AffinePoint::GENERATOR;
+    let batch_step = Scalar::from(EC_BATCH as u64);
+
+    // `scalar` is always the private key of `point`, the next point to be batched.
+    let mut scalar = Scalar::ZERO;
+    let mut point = ProjectivePoint::IDENTITY;
+    let mut since_reseed = EC_RESEED_EVERY; // forces a seed on the first pass
+    let mut batch = [ProjectivePoint::IDENTITY; EC_BATCH];
 
     loop {
         if progress.found.load(Ordering::Relaxed) {
@@ -199,27 +215,36 @@ fn search_ecdsa(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
         // Restart from a fresh random scalar periodically, so a run of related keys
         // stays short and the walk can never approach the group order.
         if since_reseed >= EC_RESEED_EVERY {
-            scalar = *p256::NonZeroScalar::random(&mut rng).as_ref();
-            point = generator * scalar;
+            scalar = *p256::NonZeroScalar::generate_from_rng(&mut rng).as_ref();
+            point = ProjectivePoint::GENERATOR * scalar;
             since_reseed = 0;
         }
 
-        let affine: p256::AffinePoint = point.to_affine();
-        let encoded = affine.to_encoded_point(false);
-        let bytes = encoded.as_bytes();
-        progress.tick(1);
-        since_reseed += 1;
+        // batch[i] is the public key of scalar + i.
+        for slot in batch.iter_mut() {
+            *slot = point;
+            point += generator;
+        }
+        let affine = ProjectivePoint::batch_normalize(&batch);
 
-        if bytes.len() == EC_BLOB - EC_PREFIX.len() {
+        for (i, affine) in affine.iter().enumerate() {
+            let encoded = affine.to_sec1_point(false);
+            let bytes = encoded.as_bytes();
+            if bytes.len() != EC_BLOB - EC_PREFIX.len() {
+                continue; // identity; unreachable in practice
+            }
+
             blob[EC_PREFIX.len()..].copy_from_slice(bytes);
             // Only the tail changed; chars before EC_FROM * 4 / 3 are fixed by the prefix.
             Base64::encode(&blob[EC_FROM..], &mut b64[EC_FROM * 4 / 3..])
                 .expect("base64 buffer sized for tail");
 
             if re.is_match(as_str(&b64)) {
+                progress.tick(i as u64 + 1);
                 // from_bytes rejects zero and anything >= the group order, which is
                 // the range check skipped by building the key from a raw scalar.
-                let secret = p256::SecretKey::from_bytes(&scalar.to_bytes())
+                let found = scalar + Scalar::from(i as u64);
+                let secret = p256::SecretKey::from_bytes(&found.to_bytes())
                     .expect("walked scalar is a valid P-256 private key");
                 return Some(
                     EcdsaKeypair::NistP256 {
@@ -231,8 +256,9 @@ fn search_ecdsa(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
             }
         }
 
-        scalar += Scalar::ONE;
-        point += generator;
+        progress.tick(EC_BATCH as u64);
+        scalar += batch_step;
+        since_reseed += EC_BATCH as u64;
     }
 }
 
@@ -385,5 +411,81 @@ fn main() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssh_key::private::KeypairData;
+
+    fn run_ecdsa(pattern: &str) -> (PrivateKey, u64) {
+        let re = Regex::new(pattern).unwrap();
+        let found = AtomicBool::new(false);
+        let total = AtomicU64::new(0);
+        let mut progress = Progress {
+            found: &found,
+            total: &total,
+            count: 0,
+            reported: 0,
+        };
+        let key = search_ecdsa(&re, &mut progress).expect("search returns a key");
+        (key, progress.count)
+    }
+
+    /// Re-derives the public point from the stored private scalar and checks it
+    /// against the stored public key, so a batch index off by one would fail.
+    fn assert_consistent(key: &PrivateKey, pattern: &str) {
+        let KeypairData::Ecdsa(EcdsaKeypair::NistP256 { public, private }) = key.key_data()
+        else {
+            panic!("expected a P-256 key");
+        };
+        let secret = p256::SecretKey::from_slice(private.as_ref()).unwrap();
+        assert_eq!(
+            secret.public_key().to_sec1_point(false).as_bytes(),
+            public.as_bytes(),
+            "public key does not match private scalar"
+        );
+        let openssh = key.public_key().to_openssh().unwrap();
+        let b64 = openssh.split_whitespace().nth(1).unwrap();
+        assert!(Regex::new(pattern).unwrap().is_match(b64), "{b64} !~ {pattern}");
+    }
+
+    #[test]
+    fn ecdsa_first_candidate() {
+        let (key, count) = run_ecdsa("");
+        assert_eq!(count, 1);
+        assert_consistent(&key, "");
+    }
+
+    #[test]
+    fn ecdsa_matches_inside_and_across_batches() {
+        // ~1/64 and ~1/4096 per candidate: hits land at varying batch indices,
+        // and the rarer pattern usually needs several batches.
+        let mut saw_mid_batch = false;
+        for pattern in ["^.{60}x", "^.{60}Zq", "^.{80}[ab]", "^.{70}Q.Q"] {
+            for _ in 0..4 {
+                let (key, count) = run_ecdsa(pattern);
+                saw_mid_batch |= count % EC_BATCH as u64 != 1;
+                assert_consistent(&key, pattern);
+            }
+        }
+        assert!(saw_mid_batch);
+    }
+
+    #[test]
+    fn ed25519_still_consistent() {
+        let re = Regex::new("^.{40}x").unwrap();
+        let found = AtomicBool::new(false);
+        let total = AtomicU64::new(0);
+        let mut progress = Progress {
+            found: &found,
+            total: &total,
+            count: 0,
+            reported: 0,
+        };
+        let key = search_ed25519(&re, &mut progress).unwrap();
+        let openssh = key.public_key().to_openssh().unwrap();
+        assert!(re.is_match(openssh.split_whitespace().nth(1).unwrap()));
     }
 }
