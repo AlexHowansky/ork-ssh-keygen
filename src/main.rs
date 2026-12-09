@@ -534,10 +534,11 @@ fn main() {
 
             println!("Found after {} keys", total);
             println!("{}", public_openssh);
+            let public_line = format!("{}\n", public_openssh);
 
             for (path, data, mode) in [
                 (key_name, private_openssh.as_bytes(), 0o600),
-                (pub_name.as_str(), public_openssh.as_bytes(), 0o644),
+                (pub_name.as_str(), public_line.as_bytes(), 0o644),
             ] {
                 if let Err(e) = write_key(path, data, mode, overwrite) {
                     eprintln!("failed to write {}: {}", path, e);
