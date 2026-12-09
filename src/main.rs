@@ -2,11 +2,10 @@ use base64ct::{Base64, Encoding};
 use ed25519_dalek::SigningKey;
 use p256::elliptic_curve::sec1::ToSec1Point;
 use p256::elliptic_curve::{BatchNormalize, Generate};
-use p256::{ProjectivePoint, Scalar};
 use rand::Rng;
 use regex::Regex;
 use ssh_key::private::{EcdsaKeypair, Ed25519Keypair};
-use ssh_key::{Algorithm, EcdsaCurve, LineEnding, PrivateKey};
+use ssh_key::{EcdsaCurve, LineEnding, PrivateKey};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -25,14 +24,29 @@ const ED_B64: usize = 68;
 /// is constant, so each candidate only re-encodes `blob[18..]` into `b64[24..]`.
 const ED_FROM: usize = 18;
 
-/// Fixed header of an `ecdsa-sha2-nistp256` blob: `u32(19) "ecdsa-sha2-nistp256"
-/// u32(8) "nistp256" u32(65)`. The 65-byte SEC1 point follows, for 104 bytes total.
-const EC_PREFIX: &[u8] =
+/// Fixed headers of the `ecdsa-sha2-nistpNNN` blobs: `u32(19) "ecdsa-sha2-nistpNNN"
+/// u32(8) "nistpNNN" u32(point_len)`, 39 bytes for every curve. The uncompressed
+/// SEC1 point follows: 65 bytes for P-256, 97 for P-384, 133 for P-521. The
+/// P-384 and P-521 blobs are not multiples of 3, so their base64 ends in `==`.
+const EC256_PREFIX: &[u8] =
     b"\x00\x00\x00\x13ecdsa-sha2-nistp256\x00\x00\x00\x08nistp256\x00\x00\x00\x41";
-const EC_BLOB: usize = 104;
-const EC_B64: usize = 140;
+const EC256_BLOB: usize = 104;
+const EC256_B64: usize = 140;
+const EC384_PREFIX: &[u8] =
+    b"\x00\x00\x00\x13ecdsa-sha2-nistp384\x00\x00\x00\x08nistp384\x00\x00\x00\x61";
+const EC384_BLOB: usize = 136;
+const EC384_B64: usize = 184;
+const EC521_PREFIX: &[u8] =
+    b"\x00\x00\x00\x13ecdsa-sha2-nistp521\x00\x00\x00\x08nistp521\x00\x00\x00\x85";
+const EC521_BLOB: usize = 172;
+const EC521_B64: usize = 232;
 /// 39 is already 3-byte aligned, so the point starts exactly at base64 char 52.
 const EC_FROM: usize = 39;
+const _: () = {
+    assert!(EC256_PREFIX.len() == EC_FROM && EC256_B64 == EC256_BLOB.div_ceil(3) * 4);
+    assert!(EC384_PREFIX.len() == EC_FROM && EC384_B64 == EC384_BLOB.div_ceil(3) * 4);
+    assert!(EC521_PREFIX.len() == EC_FROM && EC521_B64 == EC521_BLOB.div_ceil(3) * 4);
+};
 
 /// Ed25519 keys between progress reports, per thread.
 const REPORT_EVERY: u64 = 100_000;
@@ -53,7 +67,7 @@ const EC_BATCH: usize = 256;
 const _: () = assert!(EC_RESEED_EVERY.is_multiple_of(EC_BATCH as u64));
 
 const USAGE: &str =
-    "Usage: ork-ssh-keygen [-t ed25519|ecdsa] [-j N] [--overwrite] [--no-progress] <regex>";
+    "Usage: ork-ssh-keygen [-t ed25519|ecdsa] [-b 256|384|521] [-j N] [--overwrite] [--no-progress] <regex>";
 
 fn usage() -> ! {
     eprintln!("{}", USAGE);
@@ -70,7 +84,8 @@ Brute-forces SSH key pairs until the base64 body of the public key
 matches <regex>.
 
 Options:
-  -t, --type <TYPE>   Key type: ed25519 (default) or ecdsa (NIST P-256)
+  -t, --type <TYPE>   Key type: ed25519 (default) or ecdsa
+  -b, --bits <N>      ECDSA key size: 256, 384 (default) or 521
   -j, --threads <N>   Worker threads (default: 75% of available cores)
       --overwrite     Replace existing output files instead of refusing
       --no-progress   Don't print running key counts to stderr
@@ -82,22 +97,38 @@ and the run is refused unless --overwrite is given.
 
 Examples:
   ork-ssh-keygen 'cafe'
-  ork-ssh-keygen -t ecdsa -j 8 'AAAA.*d00d$'",
+  ork-ssh-keygen -t ecdsa -j 8 'cafe'
+  ork-ssh-keygen -t ecdsa -b 256 'd00d'",
         USAGE
     );
     std::process::exit(0);
 }
 
-/// Maps a `-t` value to its algorithm and the base filename used for output.
-fn key_type(name: &str) -> Option<(Algorithm, &'static str)> {
+/// Key family chosen with `-t`. ECDSA carries the curve when the name pins one
+/// (`nistp384`, ...), so a conflicting `-b` can be rejected.
+enum Family {
+    Ed25519,
+    Ecdsa(Option<EcdsaCurve>),
+}
+
+/// Maps a `-t` value to its key family.
+fn key_type(name: &str) -> Option<Family> {
     match name.to_ascii_lowercase().as_str() {
-        "ed25519" | "ssh-ed25519" => Some((Algorithm::Ed25519, "id_ed25519")),
-        "ecdsa" | "nistp256" | "ecdsa-sha2-nistp256" => Some((
-            Algorithm::Ecdsa {
-                curve: EcdsaCurve::NistP256,
-            },
-            "id_ecdsa",
-        )),
+        "ed25519" | "ssh-ed25519" => Some(Family::Ed25519),
+        "ecdsa" => Some(Family::Ecdsa(None)),
+        "nistp256" | "ecdsa-sha2-nistp256" => Some(Family::Ecdsa(Some(EcdsaCurve::NistP256))),
+        "nistp384" | "ecdsa-sha2-nistp384" => Some(Family::Ecdsa(Some(EcdsaCurve::NistP384))),
+        "nistp521" | "ecdsa-sha2-nistp521" => Some(Family::Ecdsa(Some(EcdsaCurve::NistP521))),
+        _ => None,
+    }
+}
+
+/// Maps a `-b` value to its ECDSA curve.
+fn ecdsa_bits(bits: &str) -> Option<EcdsaCurve> {
+    match bits {
+        "256" => Some(EcdsaCurve::NistP256),
+        "384" => Some(EcdsaCurve::NistP384),
+        "521" => Some(EcdsaCurve::NistP521),
         _ => None,
     }
 }
@@ -209,87 +240,122 @@ fn search_ed25519(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
     }
 }
 
-/// ECDSA P-256 search. Unlike Ed25519 the OpenSSH format stores the private scalar
-/// directly, so consecutive candidates can be walked as d+1 / P+G — one point
-/// addition each instead of a full scalar multiplication. The walk runs in
-/// batches of `EC_BATCH` projective points, which `BatchNormalize` converts to
-/// affine with a single shared field inversion (Montgomery's trick).
-fn search_ecdsa(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
-    let mut rng = rand::rng();
+/// Defines an ECDSA search for one NIST curve. Unlike Ed25519 the OpenSSH format
+/// stores the private scalar directly, so consecutive candidates can be walked as
+/// d+1 / P+G — one point addition each instead of a full scalar multiplication.
+/// The walk runs in batches of `EC_BATCH` projective points, which
+/// `BatchNormalize` converts to affine with a single shared field inversion
+/// (Montgomery's trick). A macro rather than a generic function, so each curve
+/// gets a concrete hot loop without a pile of `elliptic_curve` trait bounds.
+macro_rules! ecdsa_searcher {
+    ($name:ident, $curve:ident, $variant:ident, $prefix:expr, $blob:expr, $b64:expr) => {
+        fn $name(re: &Regex, progress: &mut Progress) -> Option<PrivateKey> {
+            use $curve::{AffinePoint, NonZeroScalar, ProjectivePoint, Scalar, SecretKey};
 
-    let mut blob = [0u8; EC_BLOB];
-    blob[..EC_PREFIX.len()].copy_from_slice(EC_PREFIX);
-    let mut b64 = [0u8; EC_B64];
-    Base64::encode(&blob, &mut b64).expect("base64 buffer sized for blob");
+            let mut rng = rand::rng();
 
-    // Mixed (projective + affine) addition is cheaper than projective + projective.
-    let generator = p256::AffinePoint::GENERATOR;
-    let batch_step = Scalar::from(EC_BATCH as u64);
+            let mut blob = [0u8; $blob];
+            blob[..$prefix.len()].copy_from_slice($prefix);
+            let mut b64 = [0u8; $b64];
+            Base64::encode(&blob, &mut b64).expect("base64 buffer sized for blob");
 
-    // `scalar` is always the private key of `point`, the next point to be batched.
-    let mut scalar = Scalar::ZERO;
-    let mut point = ProjectivePoint::IDENTITY;
-    let mut since_reseed = EC_RESEED_EVERY; // forces a seed on the first pass
-    let mut batch = [ProjectivePoint::IDENTITY; EC_BATCH];
+            // Mixed (projective + affine) addition is cheaper than projective + projective.
+            let generator = AffinePoint::GENERATOR;
+            let batch_step = Scalar::from(EC_BATCH as u64);
 
-    loop {
-        if progress.found.load(Ordering::Relaxed) {
-            return None;
-        }
+            // `scalar` is always the private key of `point`, the next point to be batched.
+            let mut scalar = Scalar::ZERO;
+            let mut point = ProjectivePoint::IDENTITY;
+            let mut since_reseed = EC_RESEED_EVERY; // forces a seed on the first pass
+            let mut batch = [ProjectivePoint::IDENTITY; EC_BATCH];
 
-        // Restart from a fresh random scalar periodically, so a run of related keys
-        // stays short and the walk can never approach the group order.
-        if since_reseed >= EC_RESEED_EVERY {
-            scalar = *p256::NonZeroScalar::generate_from_rng(&mut rng).as_ref();
-            point = ProjectivePoint::GENERATOR * scalar;
-            since_reseed = 0;
-        }
+            loop {
+                if progress.found.load(Ordering::Relaxed) {
+                    return None;
+                }
 
-        // batch[i] is the public key of scalar + i.
-        for slot in batch.iter_mut() {
-            *slot = point;
-            point += generator;
-        }
-        let affine = ProjectivePoint::batch_normalize(&batch);
+                // Restart from a fresh random scalar periodically, so a run of related
+                // keys stays short and the walk can never approach the group order.
+                if since_reseed >= EC_RESEED_EVERY {
+                    scalar = *NonZeroScalar::generate_from_rng(&mut rng).as_ref();
+                    point = ProjectivePoint::GENERATOR * scalar;
+                    since_reseed = 0;
+                }
 
-        for (i, affine) in affine.iter().enumerate() {
-            let encoded = affine.to_sec1_point(false);
-            let bytes = encoded.as_bytes();
-            if bytes.len() != EC_BLOB - EC_PREFIX.len() {
-                continue; // identity; unreachable in practice
-            }
+                // batch[i] is the public key of scalar + i.
+                for slot in batch.iter_mut() {
+                    *slot = point;
+                    point += generator;
+                }
+                let affine = ProjectivePoint::batch_normalize(&batch);
 
-            blob[EC_PREFIX.len()..].copy_from_slice(bytes);
-            // Only the tail changed; chars before EC_FROM * 4 / 3 are fixed by the prefix.
-            Base64::encode(&blob[EC_FROM..], &mut b64[EC_FROM * 4 / 3..])
-                .expect("base64 buffer sized for tail");
-
-            if re.is_match(as_str(&b64)) {
-                progress.tick(i as u64 + 1);
-                // from_bytes rejects zero and anything >= the group order, which is
-                // the range check skipped by building the key from a raw scalar.
-                let found = scalar + Scalar::from(i as u64);
-                let secret = p256::SecretKey::from_bytes(&found.to_bytes())
-                    .expect("walked scalar is a valid P-256 private key");
-                return Some(
-                    EcdsaKeypair::NistP256 {
-                        public: encoded,
-                        private: secret.into(),
+                for (i, affine) in affine.iter().enumerate() {
+                    let encoded = affine.to_sec1_point(false);
+                    let bytes = encoded.as_bytes();
+                    if bytes.len() != $blob - $prefix.len() {
+                        continue; // identity; unreachable in practice
                     }
-                    .into(),
-                );
+
+                    blob[$prefix.len()..].copy_from_slice(bytes);
+                    // Only the tail changed; chars before EC_FROM * 4 / 3 are fixed by
+                    // the prefix. The tail encode also writes any trailing `=` padding.
+                    Base64::encode(&blob[EC_FROM..], &mut b64[EC_FROM * 4 / 3..])
+                        .expect("base64 buffer sized for tail");
+
+                    if re.is_match(as_str(&b64)) {
+                        progress.tick(i as u64 + 1);
+                        // from_bytes rejects zero and anything >= the group order, which
+                        // is the range check skipped by building the key from a raw scalar.
+                        let found = scalar + Scalar::from(i as u64);
+                        let secret = SecretKey::from_bytes(&found.to_bytes())
+                            .expect("walked scalar is a valid private key");
+                        return Some(
+                            EcdsaKeypair::$variant {
+                                public: encoded,
+                                private: secret.into(),
+                            }
+                            .into(),
+                        );
+                    }
+                }
+
+                progress.tick(EC_BATCH as u64);
+                scalar += batch_step;
+                since_reseed += EC_BATCH as u64;
             }
         }
-
-        progress.tick(EC_BATCH as u64);
-        scalar += batch_step;
-        since_reseed += EC_BATCH as u64;
-    }
+    };
 }
+
+ecdsa_searcher!(
+    search_ecdsa_p256,
+    p256,
+    NistP256,
+    EC256_PREFIX,
+    EC256_BLOB,
+    EC256_B64
+);
+ecdsa_searcher!(
+    search_ecdsa_p384,
+    p384,
+    NistP384,
+    EC384_PREFIX,
+    EC384_BLOB,
+    EC384_B64
+);
+ecdsa_searcher!(
+    search_ecdsa_p521,
+    p521,
+    NistP521,
+    EC521_PREFIX,
+    EC521_BLOB,
+    EC521_B64
+);
 
 fn main() {
     let mut type_arg: Option<String> = None;
     let mut threads_arg: Option<String> = None;
+    let mut bits_arg: Option<String> = None;
     let mut overwrite = false;
     let mut show_progress = true;
     let mut positional: Vec<String> = Vec::new();
@@ -316,6 +382,16 @@ fn main() {
                     usage();
                 }
             }
+        } else if let Some(value) = arg.strip_prefix("--bits=") {
+            bits_arg = Some(value.to_string());
+        } else if arg == "-b" || arg == "--bits" {
+            match args.next() {
+                Some(value) => bits_arg = Some(value),
+                None => {
+                    eprintln!("Missing value for {}", arg);
+                    usage();
+                }
+            }
         } else if arg == "--overwrite" {
             overwrite = true;
         } else if arg == "--no-progress" {
@@ -330,12 +406,43 @@ fn main() {
         }
     }
 
-    let (algorithm, key_name) = match type_arg {
-        Some(name) => key_type(&name).unwrap_or_else(|| {
+    let family = match type_arg.as_deref() {
+        Some(name) => key_type(name).unwrap_or_else(|| {
             eprintln!("Unknown key type: {}", name);
             usage();
         }),
-        None => (Algorithm::Ed25519, "id_ed25519"),
+        None => Family::Ed25519,
+    };
+    let bits_curve = bits_arg.as_deref().map(|bits| {
+        ecdsa_bits(bits).unwrap_or_else(|| {
+            eprintln!("ECDSA key size must be 256, 384 or 521, got: {}", bits);
+            usage();
+        })
+    });
+
+    // `None` for Ed25519, otherwise the ECDSA curve to search.
+    let (curve, key_name) = match family {
+        Family::Ed25519 => {
+            if bits_curve.is_some() {
+                eprintln!("-b only applies to -t ecdsa");
+                usage();
+            }
+            (None, "id_ed25519")
+        }
+        Family::Ecdsa(named) => {
+            let curve = match (named, bits_curve) {
+                (Some(named), Some(bits)) if named != bits => {
+                    eprintln!(
+                        "key type {} conflicts with -b {}",
+                        type_arg.as_deref().unwrap_or_default(),
+                        bits_arg.as_deref().unwrap_or_default()
+                    );
+                    usage();
+                }
+                (named, bits) => named.or(bits).unwrap_or(EcdsaCurve::NistP384),
+            };
+            (Some(curve), "id_ecdsa")
+        }
     };
 
     let mut positional = positional.into_iter();
@@ -390,25 +497,23 @@ fn main() {
     let handles: Vec<_> = (0..num_threads)
         .map(|_| {
             let pattern = pattern.clone();
-            let algorithm = algorithm.clone();
             let found = Arc::clone(&found);
             let total_count = Arc::clone(&total_count);
 
             thread::spawn(move || {
                 let re = Regex::new(&pattern).unwrap();
-                let ecdsa = matches!(
-                    algorithm,
-                    Algorithm::Ecdsa {
-                        curve: EcdsaCurve::NistP256
-                    }
-                );
-                let every = if ecdsa { EC_REPORT_EVERY } else { REPORT_EVERY };
+                let every = if curve.is_some() {
+                    EC_REPORT_EVERY
+                } else {
+                    REPORT_EVERY
+                };
                 let mut progress = Progress::new(&found, &total_count, every, show_progress);
 
-                let key = if ecdsa {
-                    search_ecdsa(&re, &mut progress)
-                } else {
-                    search_ed25519(&re, &mut progress)
+                let key = match curve {
+                    None => search_ed25519(&re, &mut progress),
+                    Some(EcdsaCurve::NistP256) => search_ecdsa_p256(&re, &mut progress),
+                    Some(EcdsaCurve::NistP384) => search_ecdsa_p384(&re, &mut progress),
+                    Some(EcdsaCurve::NistP521) => search_ecdsa_p521(&re, &mut progress),
                 }?;
 
                 found.store(true, Ordering::Relaxed);
@@ -448,25 +553,53 @@ mod tests {
     use super::*;
     use ssh_key::private::KeypairData;
 
-    fn run_ecdsa(pattern: &str) -> (PrivateKey, u64) {
+    type Search = fn(&Regex, &mut Progress<'_>) -> Option<PrivateKey>;
+
+    const CURVES: [(EcdsaCurve, Search); 3] = [
+        (EcdsaCurve::NistP256, search_ecdsa_p256),
+        (EcdsaCurve::NistP384, search_ecdsa_p384),
+        (EcdsaCurve::NistP521, search_ecdsa_p521),
+    ];
+
+    fn run_ecdsa(search: Search, pattern: &str) -> (PrivateKey, u64) {
         let re = Regex::new(pattern).unwrap();
         let found = AtomicBool::new(false);
         let total = AtomicU64::new(0);
         let mut progress = Progress::new(&found, &total, REPORT_EVERY, false);
-        let key = search_ecdsa(&re, &mut progress).expect("search returns a key");
+        let key = search(&re, &mut progress).expect("search returns a key");
         (key, progress.count)
     }
 
     /// Re-derives the public point from the stored private scalar and checks it
     /// against the stored public key, so a batch index off by one would fail.
-    fn assert_consistent(key: &PrivateKey, pattern: &str) {
-        let KeypairData::Ecdsa(EcdsaKeypair::NistP256 { public, private }) = key.key_data() else {
-            panic!("expected a P-256 key");
+    fn assert_consistent(key: &PrivateKey, curve: EcdsaCurve, pattern: &str) {
+        let KeypairData::Ecdsa(pair) = key.key_data() else {
+            panic!("expected an ECDSA key");
         };
-        let secret = p256::SecretKey::from_slice(private.as_ref()).unwrap();
+        assert_eq!(pair.curve(), curve);
+        let derived = match pair {
+            EcdsaKeypair::NistP256 { private, .. } => p256::SecretKey::from_slice(private.as_ref())
+                .unwrap()
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec(),
+            EcdsaKeypair::NistP384 { private, .. } => p384::SecretKey::from_slice(private.as_ref())
+                .unwrap()
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec(),
+            EcdsaKeypair::NistP521 { private, .. } => p521::SecretKey::from_slice(private.as_ref())
+                .unwrap()
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes()
+                .to_vec(),
+        };
         assert_eq!(
-            secret.public_key().to_sec1_point(false).as_bytes(),
-            public.as_bytes(),
+            derived,
+            pair.public_key_bytes(),
             "public key does not match private scalar"
         );
         let openssh = key.public_key().to_openssh().unwrap();
@@ -479,24 +612,38 @@ mod tests {
 
     #[test]
     fn ecdsa_first_candidate() {
-        let (key, count) = run_ecdsa("");
-        assert_eq!(count, 1);
-        assert_consistent(&key, "");
+        for (curve, search) in CURVES {
+            let (key, count) = run_ecdsa(search, "");
+            assert_eq!(count, 1);
+            assert_consistent(&key, curve, "");
+        }
+    }
+
+    #[test]
+    fn ecdsa_regex_sees_padding() {
+        // P-384 and P-521 blobs are 1 mod 3 bytes, so OpenSSH's base64 ends in `==`.
+        for (curve, search) in &CURVES[1..] {
+            let (key, count) = run_ecdsa(*search, "[^=]==$");
+            assert_eq!(count, 1);
+            assert_consistent(&key, *curve, "[^=]==$");
+        }
     }
 
     #[test]
     fn ecdsa_matches_inside_and_across_batches() {
         // ~1/64 and ~1/4096 per candidate: hits land at varying batch indices,
         // and the rarer pattern usually needs several batches.
-        let mut saw_mid_batch = false;
-        for pattern in ["^.{60}x", "^.{60}Zq", "^.{80}[ab]", "^.{70}Q.Q"] {
-            for _ in 0..4 {
-                let (key, count) = run_ecdsa(pattern);
-                saw_mid_batch |= count % EC_BATCH as u64 != 1;
-                assert_consistent(&key, pattern);
+        for (curve, search) in CURVES {
+            let mut saw_mid_batch = false;
+            for pattern in ["^.{60}x", "^.{60}Zq", "^.{80}[ab]", "^.{70}Q.Q"] {
+                for _ in 0..4 {
+                    let (key, count) = run_ecdsa(search, pattern);
+                    saw_mid_batch |= count % EC_BATCH as u64 != 1;
+                    assert_consistent(&key, curve, pattern);
+                }
             }
+            assert!(saw_mid_batch, "{curve:?}");
         }
-        assert!(saw_mid_batch);
     }
 
     #[test]

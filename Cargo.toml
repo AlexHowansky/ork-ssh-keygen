@@ -4,13 +4,15 @@ version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-ssh-key = { version = "^0.7.0", features = ["ed25519", "p256", "rand_core"] }
+ssh-key = { version = "^0.7.0", features = ["ed25519", "p256", "p384", "p521", "rand_core"] }
 regex = "^1.13"
 base64ct = "^1.8.3"
 
 # main.rs uses these types directly in the hot loops, so they must unify with
-# ssh-key's own copies (ssh-key 0.7 depends on ed25519-dalek ^3, p256 ^0.14
-# and rand_core ^0.10). Check with `cargo tree -d` after any bump.
+# ssh-key's own copies (ssh-key 0.7 depends on ed25519-dalek ^3, p256/p384/p521
+# ^0.14 and rand_core ^0.10). Check with `cargo tree -d` after any bump.
 ed25519-dalek = "^3.0"
 p256 = { version = "^0.14.0", default-features = false, features = ["arithmetic"] }
+p384 = { version = "^0.14.0", default-features = false, features = ["arithmetic"] }
+p521 = { version = "^0.14.0", default-features = false, features = ["arithmetic"] }
 rand = "^0.10.4"
